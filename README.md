@@ -40,6 +40,16 @@ curl http://localhost:18397/health
 - 训练窗口按搜索事件时间取左闭右开区间。标签事件不晚于截值，同一曝光选截值前最新一条。样本关联曝光版的物料、时刻和接待分，避免用后来补录的版本覆盖特征。窗口最大 31 天，标签基于 worker 计算时已录入的记录。
 - 样本 JSON 支持 `limit` 与 `offset` 分页。演示没有训练模型和个人身份数据。
 
+## 试投搜索（末位等概率抽签）
+
+固定排在前头的常规席位不做扰动：`POST /searches` 携带 `"trial": true`（或直接调用 `POST /searches/trial`、`POST /searches/trial-search`）时，前 `max_results-1` 席仍按距离、评分、编号的常规口径确定，末位从**其余全部合格点**中等概率抽一处；候选池大小为 N 时，每个剩余点当时的抽中概率为 `1/N`，权重为其倒数 `N`。抽签只依赖查询事务内的合格点快照，结果不写入 45 秒结果缓存；条件相同但咨询号不同的新咨询（或不带咨询号的并发提交）各自独立抽签。
+
+- 请求可带业务咨询号 `inquiry_no`（也接受 `inquiry_id`、`consult_no`、`idempotency_key` 等别名字段，或 `Idempotency-Key`、`X-Inquiry-No` 等请求头）。`drop_searches.inquiry_no` 上有部分唯一索引：同一咨询号的并发提交或重试只产生一个曝光批次，后续请求原样拿回原榜、原抽签位与当时概率，不新增曝光。
+- 响应与 `GET /searches/{id}` 在原有 `search`、`exposures` 之外返回 `trial` 与 `draw`（`rank`、`point_code`、`pool_size`、`draw_probability`、`weight`），抽签位曝光行带 `draw_probability`；顶层同时给出 `draw_probability`、`weight` 便于核对。
+- 管理员人工切换到 `fallback`（`policy_override`）或主链路 Redis 故障进入复核清单（`cache_failure`）时照常返回清单点位，但该批次 `trial=false`、不写抽签记录，**不收作试投**。
+- 样本任务沿用曝光版特征与标签截点：试投搜索只收录**有反馈的抽签位**（同批次常规席位的反馈不进入样本），概率与权重冻结在抽签当时并回写 `drop_samples.draw_probability`、`drop_samples.weight` 及 `features.draw_probability`、`features.weight`，`GET /sample-runs/{run_id}` 可直接核对。`POST /sample-runs` 可选 `"trial_only": true`（或 `"scope": "trial"`）让整批只含抽签位；缺省口径保持不变，普通检索的反馈样本照常收录且权重为空。
+- 持久化由迁移 `013_trial_search.sql` 增加：`drop_searches.trial/inquiry_no` 与咨询号唯一索引、`drop_exposures.draw_probability`、`drop_trial_draws` 抽签记录、`sample_runs.trial_only` 与 `drop_samples.draw_probability/weight`；`route_reason` 新增 `trial_draw` 取值。
+
 ## 技术与运维
 
 | 模块 | 实现 |
@@ -49,6 +59,6 @@ curl http://localhost:18397/health
 | 反馈和特征 | `backend/domain/feedback.py`、`samples.py`，业务 SQL 位于 `backend/migrations/` |
 | 网关 | Nginx 转发 API |
 
-枚举 `Material`、`Route`、`Outcome` 在 `backend/domain/contracts.py` 维护，迁移 `010_collection_network.sql`、`011_exposure_history.sql`、`012_learning_samples.sql` 提供持久化限制。五个容器均可用 `docker compose ps` 查看，排查时用 `docker compose logs backend worker`。本地开发从 `backend/` 装载 `requirements.txt` 后用 `uvicorn main:app --reload`，提供 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`。Compose 端口通过 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT` 配置，`SEED_DEMO` 控制自动导入。共享环境应更换演示口令和密钥。用 `docker compose down -v` 清理本地演示。
+枚举 `Material`、`Route`、`Outcome` 在 `backend/domain/contracts.py` 维护，迁移 `010_collection_network.sql`、`011_exposure_history.sql`、`012_learning_samples.sql`、`013_trial_search.sql` 提供持久化限制。五个容器均可用 `docker compose ps` 查看，排查时用 `docker compose logs backend worker`。本地开发从 `backend/` 装载 `requirements.txt` 后用 `uvicorn main:app --reload`，提供 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`。Compose 端口通过 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT` 配置，`SEED_DEMO` 控制自动导入。共享环境应更换演示口令和密钥。用 `docker compose down -v` 清理本地演示。
 
 MIT 许可。详见 [LICENSE](LICENSE)。

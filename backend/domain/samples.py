@@ -6,9 +6,9 @@ from core.jobs import enqueue
 
 def queue_window(conn, data, actor):
     run = conn.execute(
-        """INSERT INTO sample_runs(starts_at,ends_at,label_cutoff,created_by)
-           VALUES (%s,%s,%s,%s) RETURNING id,state""",
-        (data.starts_at, data.ends_at, data.label_cutoff, actor),
+        """INSERT INTO sample_runs(starts_at,ends_at,label_cutoff,created_by,trial_only)
+           VALUES (%s,%s,%s,%s,%s) RETURNING id,state""",
+        (data.starts_at, data.ends_at, data.label_cutoff, actor, data.trial_only),
     ).fetchone()
     return {**run, "job": enqueue(conn, "build_drop_samples", {"run": run["id"]})}
 
@@ -29,26 +29,37 @@ def populate(conn, run_id):
         """WITH chosen AS (
              SELECT DISTINCT ON (e.search_id,e.point_code)
                     e.search_id,e.point_code,e.revision_id,e.rank,e.distance,
-                    s.event_at,s.material,s.route,s.policy_id,s.grid_x,s.grid_y,
+                    s.event_at,s.material,s.route,s.policy_id,s.grid_x,s.grid_y,s.trial AS search_trial,
                     f.id AS feedback_id,f.observed_at,f.outcome,
-                    r.intake_score,r.opens,r.closes,r.materials,r.effective_at
+                    r.intake_score,r.opens,r.closes,r.materials,r.effective_at,
+                    d.pool_size AS draw_pool_size,d.probability AS draw_probability,d.weight AS draw_weight
              FROM drop_searches s JOIN drop_exposures e ON e.search_id=s.id
                   JOIN drop_feedback f ON f.search_id=e.search_id AND f.point_code=e.point_code
                      AND f.revision_id=e.revision_id
                   JOIN drop_revisions r ON r.id=e.revision_id AND r.point_code=e.point_code
+                  LEFT JOIN drop_trial_draws d
+                         ON d.search_id=e.search_id AND d.point_code=e.point_code
              WHERE s.event_at >= %s AND s.event_at < %s AND f.observed_at <= %s
                    AND r.effective_at <= s.event_at
+                   AND (%s = false OR d.search_id IS NOT NULL)
+                   AND (s.trial = false OR d.search_id IS NOT NULL)
              ORDER BY e.search_id,e.point_code,f.observed_at DESC,f.id DESC
            )
            INSERT INTO drop_samples(run_id,search_id,point_code,revision_id,feedback_id,
-                                    feature_time,label_time,outcome,features)
+                                    feature_time,label_time,outcome,features,
+                                    draw_probability,weight)
            SELECT %s,search_id,point_code,revision_id,feedback_id,event_at,observed_at,outcome,
                   jsonb_build_object('material',material,'route',route,'policy_id',policy_id,
                       'rank',rank,'distance',distance,'grid_x',grid_x,'grid_y',grid_y,
                       'intake_score',intake_score,'opens',opens,'closes',closes,
-                      'accepted_materials',materials,'revision_effective_at',effective_at)
+                      'accepted_materials',materials,'revision_effective_at',effective_at,
+                      'trial',search_trial,'draw_pool_size',draw_pool_size,
+                      'draw_probability',draw_probability,'weight',draw_weight),
+                  draw_probability,draw_weight
            FROM chosen""",
-        (run["starts_at"], run["ends_at"], run["label_cutoff"], run_id),
+        (
+            run["starts_at"], run["ends_at"], run["label_cutoff"], run["trial_only"], run_id,
+        ),
     ).rowcount
     conn.execute(
         "UPDATE sample_runs SET state='ready',sample_count=%s WHERE id=%s",
@@ -62,8 +73,12 @@ def read_samples(conn, run_id, limit, offset):
     if run["state"] == "queued":
         return {"run": run, "samples": [], "offset": offset, "limit": limit}
     rows = conn.execute(
-        """SELECT search_id,point_code,revision_id,feedback_id,feature_time,label_time,outcome,features
+        """SELECT search_id,point_code,revision_id,feedback_id,feature_time,label_time,outcome,
+                  features,draw_probability,weight
            FROM drop_samples WHERE run_id=%s ORDER BY search_id,point_code LIMIT %s OFFSET %s""",
         (run_id, limit, offset),
     ).fetchall()
+    for row in rows:
+        if row["draw_probability"] is not None:
+            row["probability"] = row["draw_probability"]
     return {"run": run, "samples": rows, "offset": offset, "limit": limit}
